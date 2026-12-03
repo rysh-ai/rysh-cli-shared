@@ -73,3 +73,51 @@ func TestPlanningStatusCarriesTheRequestID(t *testing.T) {
 		t.Fatalf("status = %+v", st)
 	}
 }
+
+// C6 (qa B9 step 10): an interrupt stops the agent. A steer queued behind the
+// interrupted run must not start a new turn when that run's Done arrives,
+// or that turn asks for the same approval again and needs_you never clears.
+// The interrupt drops the queued deliveries and any superseding prompt.
+func TestHandleCancel_DropsQueuedAndPendingPrompts(t *testing.T) {
+	cancelled := false
+	a := &LLMPromptExecutionActor{
+		paneID:        "pane-1",
+		activeOrch:    &actor.PID{},
+		cancelFn:      func() { cancelled = true },
+		pendingPrompt: &msg.MsgAgenticPrompt{RequestID: "u"},
+		queuedPrompts: []*msg.MsgAgenticPrompt{{RequestID: "steer", Queue: true}, {RequestID: "q2", Queue: true}},
+	}
+	a.handleCancel()
+
+	if !cancelled || a.cancelFn != nil {
+		t.Fatal("the interrupt did not cancel the run in flight")
+	}
+	if a.pendingPrompt != nil || len(a.queuedPrompts) != 0 {
+		t.Fatalf("after an interrupt: pending %+v, queued %d; want none", a.pendingPrompt, len(a.queuedPrompts))
+	}
+	if p := a.nextPrompt(); p != nil {
+		t.Fatalf("the interrupted run's Done would start %+v", p)
+	}
+}
+
+// An interrupt with nothing queued still cancels and leaves nothing behind.
+func TestHandleCancel_NothingQueued(t *testing.T) {
+	cancelled := false
+	a := &LLMPromptExecutionActor{paneID: "pane-1", activeOrch: &actor.PID{}, cancelFn: func() { cancelled = true }}
+	a.handleCancel()
+	if !cancelled || a.nextPrompt() != nil {
+		t.Fatalf("cancelled %v, next %+v", cancelled, a.nextPrompt())
+	}
+}
+
+// A delivery sent AFTER the interrupt is a new instruction: it still waits
+// for the interrupted run to end and then starts.
+func TestHandleCancel_DeliveryAfterTheInterruptStillRuns(t *testing.T) {
+	a := &LLMPromptExecutionActor{paneID: "pane-1", activeOrch: &actor.PID{}, cancelFn: func() {}}
+	a.handleCancel()
+	later := &msg.MsgAgenticPrompt{RequestID: "later", Queue: true}
+	a.handlePrompt(nil, later)
+	if p := a.nextPrompt(); p != later {
+		t.Fatalf("next = %+v, want the delivery sent after the interrupt", p)
+	}
+}

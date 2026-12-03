@@ -149,6 +149,9 @@ type LLMPromptExecutionActor struct {
 	// Unlike runAutoApprove it survives disarmRunBudget, so it holds across
 	// runs until explicitly revoked.
 	autoApproveAll bool
+	// gatedTools is applied to every spawned orchestrator: those tools always
+	// raise an approval, under autoApproveAll and runAutoApprove too (HF-1).
+	gatedTools []string
 
 	// groundingMode is propagated to every spawned orchestrator: "" / off,
 	// prompt (advisory protocol in the system prompt), or enforced (read-only
@@ -718,10 +721,7 @@ func (a *LLMPromptExecutionActor) startPrompt(ctx actor.Context, m *msg.MsgAgent
 	if a.nat != nil {
 		orch.SetSecretNAT(a.nat)
 	}
-	// Headless auto-approval (humanoids/agents): every tool runs without a prompt.
-	if a.autoApproveAll || a.runAutoApprove {
-		orch.SetAutoApproveAll(true)
-	}
+	a.applyApprovalSettings(orch)
 	// Grounding protocol: read the codebase like a human before acting. The
 	// finalizer/takeover leg skips it: it continues an already-grounded
 	// conversation and must spend its reserved budget on wrapping up, not on
@@ -767,8 +767,25 @@ func (a *LLMPromptExecutionActor) handleCancel() {
 		a.cancelFn()
 		a.cancelFn = nil
 	}
+	// An interrupt stops the agent: what was waiting behind the run is dropped,
+	// not started when the run's Done arrives. A queued steer would otherwise
+	// open a new turn that asks the same approval again (C6, qa B9 step 10).
+	// A delivery sent after the interrupt is new and still runs.
+	dropped := len(a.queuedPrompts)
+	if a.pendingPrompt != nil {
+		dropped++
+	}
+	a.pendingPrompt = nil
+	a.queuedPrompts = nil
+	if dropped > 0 {
+		slog.Info("agentic: interrupt dropped waiting prompts", "pane", a.paneID, "dropped", dropped)
+	}
 	if a.activeOrchID != "" {
-		a.emitOutput(a.activeOrchID, "text", "\n[Interrupted — state preserved; type 'continue' to resume]\n")
+		note := "\n[Interrupted — state preserved; type 'continue' to resume]\n"
+		if dropped > 0 {
+			note = fmt.Sprintf("\n[Interrupted — state preserved; %d waiting prompt(s) dropped; type 'continue' to resume]\n", dropped)
+		}
+		a.emitOutput(a.activeOrchID, "text", note)
 	}
 }
 
@@ -1331,6 +1348,22 @@ func (a *LLMPromptExecutionActor) SetAutoApproval(key string) {
 // humanoids/agents that have no human approver.
 func (a *LLMPromptExecutionActor) SetAutoApproveAll(b bool) {
 	a.autoApproveAll = b
+}
+
+// SetGatedTools names the tools every orchestrator this actor spawns gates,
+// whatever headless auto-approve says (HF-1). The names are copied.
+func (a *LLMPromptExecutionActor) SetGatedTools(names []string) {
+	a.gatedTools = append([]string(nil), names...)
+}
+
+// applyApprovalSettings gives a new orchestrator this actor's approval
+// settings. Headless auto-approval (humanoids/agents): every tool runs
+// without a prompt, except a gated one.
+func (a *LLMPromptExecutionActor) applyApprovalSettings(orch *OrchestratorActor) {
+	if a.autoApproveAll || a.runAutoApprove {
+		orch.SetAutoApproveAll(true)
+	}
+	orch.SetGatedTools(a.gatedTools)
 }
 
 // SetGroundingMode selects the grounding protocol (GroundingOff /

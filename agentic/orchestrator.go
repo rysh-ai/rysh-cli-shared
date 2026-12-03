@@ -108,6 +108,10 @@ type OrchestratorActor struct {
 	// never publishes an approval request or spawns an approval pane. Used by
 	// headless actors with no human at the keyboard (humanoids/agents).
 	autoApproveAll bool
+	// gatedTools always raise an approval, whatever autoApproveAll, the
+	// session registry or a policy AUTO rule says (HF-1, security-lead ledger
+	// 494): the host tools of an agent driven by an outside contact.
+	gatedTools map[string]bool
 
 	// Loop detection
 	callHistory   []loopEntry
@@ -350,6 +354,35 @@ func NewOrchestratorActor(
 // spawned. Used for humanoids/agents that have no human approver.
 func (o *OrchestratorActor) SetAutoApproveAll(b bool) {
 	o.autoApproveAll = b
+}
+
+// GatedToolRule is the rule a gated tool's approval cites, so the approval
+// description carries the policy-rule mark a humanoid holds a request by.
+const GatedToolRule = "contact-driven host tool (HF-1)"
+
+// SetGatedTools names the tools that always raise an approval (HF-1). The
+// names are copied; nil or empty clears the set.
+func (o *OrchestratorActor) SetGatedTools(names []string) {
+	o.gatedTools = gatedSet(names)
+}
+
+func gatedSet(names []string) map[string]bool {
+	if len(names) == 0 {
+		return nil
+	}
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}
+
+func (o *OrchestratorActor) gatedToolNames() []string {
+	names := make([]string, 0, len(o.gatedTools))
+	for n := range o.gatedTools {
+		names = append(names, n)
+	}
+	return names
 }
 
 // SetPermissionPolicy installs a fine-grained tool-permission policy.
@@ -1937,8 +1970,14 @@ func (o *OrchestratorActor) emitToolResult(toolName string, output *tools.ToolOu
 //  2. Policy AUTO (auto_approve / bash.allow) → skip approval.
 //  3. Otherwise the tool's classifier, then the session registry / headless flag.
 //
+// A gated tool (SetGatedTools, HF-1) is gated before any of these and cites
+// GatedToolRule.
+//
 // Returns the resolved needsApproval and the matched policy rule ID ("" if none).
 func (o *OrchestratorActor) decideApproval(toolName string, input json.RawMessage, classifierRequires bool) (bool, string) {
+	if o.gatedTools[toolName] {
+		return true, GatedToolRule
+	}
 	needsApproval := classifierRequires
 	forceGate := false
 	policyRule := ""
@@ -2400,12 +2439,15 @@ func (o *OrchestratorActor) handleSubAgentSpawn(ctx actor.Context, req *subAgent
 //   - autoApproveAll is copied verbatim. Policy gate rules (always_gate /
 //     bash.deny) still override it in the child's own decideApproval
 //     (forceGate), so an org gate holds across the delegation boundary too.
+//   - gatedTools are copied, so a sub-agent of a contact-driven agent gates
+//     the same host tools (HF-1).
 func (o *OrchestratorActor) inheritExecutionSettings(childOrch *OrchestratorActor) {
 	if o.groundingMode == GroundingPrompt || o.groundingMode == GroundingEnforced {
 		childOrch.SetGroundingMode(GroundingPrompt)
 	}
 	childOrch.SetSecretNAT(o.nat)
 	childOrch.SetAutoApproveAll(o.autoApproveAll)
+	childOrch.SetGatedTools(o.gatedToolNames())
 }
 
 // surfaceToolResultContent renders a tool result for inclusion as a `tool`

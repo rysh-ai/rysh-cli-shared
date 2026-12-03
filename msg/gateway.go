@@ -42,6 +42,12 @@ import "time"
 type GatewayUsageRollup struct {
 	// Tenant is the customer dimension from 022 §4.3. "" = untenanted.
 	Tenant string `json:"tenant,omitempty"`
+	// Agent, Task and Seat are the CLI ledger's CF labels (cost per agent, per
+	// task, per seat; TC team cost view). Empty = unlabelled. Labels only,
+	// bounded by the CLI (64 bytes); an old server ignores them.
+	Agent string `json:"agent,omitempty"`
+	Task  string `json:"task,omitempty"`
+	Seat  string `json:"seat,omitempty"`
 	// UsageDate is the UTC calendar day, "YYYY-MM-DD" — the same string form
 	// invoke_op_usage uses, so the unique key is a stable upsert target.
 	UsageDate    string `json:"usage_date"`
@@ -75,7 +81,96 @@ type MsgGatewayUsageBatch struct {
 	// back out of the subject token.
 	WorkspaceID string               `json:"workspace_id"`
 	Rollups     []GatewayUsageRollup `json:"rollups"`
-	SentAt      time.Time            `json:"sent_at"`
+	// ModelDays are usage history day totals (design 096 T-1), sent only when
+	// the workspace admin turned history upload on. An old server ignores them.
+	ModelDays []GatewayModelDay `json:"model_days,omitempty"`
+	// MachineKey names the machine the ModelDays and Limits come from (T3-6):
+	// 32 lowercase hex, an HMAC of a random secret kept on that machine with
+	// the workspace id, so it says nothing about the machine and differs per
+	// workspace. The server keys day totals by it, so two machines of one
+	// member add up instead of replacing each other. "" = an old client.
+	MachineKey string `json:"machine_key,omitempty"`
+	// Limits are the newest subscription window readings the machine's
+	// harnesses recorded (T3-6), sent with ModelDays under the same switch.
+	Limits []GatewayLimitReading `json:"limits,omitempty"`
+	SentAt time.Time             `json:"sent_at"`
+}
+
+// GatewayLimitReading is how full one subscription window of one harness was
+// when the harness last recorded it (T3-6). Numbers only: never an account,
+// key, path or text (a reflection test holds the field list).
+type GatewayLimitReading struct {
+	Harness       string    `json:"harness"`
+	Window        string    `json:"window"` // "primary" or "secondary"
+	WindowMinutes int64     `json:"window_minutes,omitempty"`
+	UsedPercent   float64   `json:"used_percent"`
+	ResetsAt      time.Time `json:"resets_at"` // zero when unknown
+	ObservedAt    time.Time `json:"observed_at"`
+}
+
+// MachineKeyValid reports whether s is a machine key: 32 lowercase hex.
+func MachineKeyValid(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// GatewayModelDay is one UTC day of one member's usage for one harness and
+// model (design 096 T-1). Each is the day's ABSOLUTE total, recomputed whole
+// by the reader, so the server replaces its row and a replayed batch cannot
+// double count. Model names and numbers only: never a workspace, path, pane,
+// session or any text (UH-5; a reflection test holds the field list).
+type GatewayModelDay struct {
+	// Date is the UTC calendar day, "YYYY-MM-DD".
+	Date string `json:"date"`
+	// Harness is the CLI the usage ran through: "claude", "codex", or the
+	// proxy client name for ledger rows ("aider", "opencode", ...).
+	Harness string `json:"harness"`
+	// Model is the model name the harness recorded. Ledger rows carry no
+	// model and send ModelDayModelLedger (surfaces show it as "(ledger)"; the
+	// brackets would fail ModelDayLabel).
+	Model string `json:"model"`
+	// Source is ModelDaySourceHarness or ModelDaySourceLedger.
+	Source       string `json:"source"`
+	In           int64  `json:"in"`
+	Out          int64  `json:"out"`
+	CacheRead    int64  `json:"cache_read"`
+	CacheWrite   int64  `json:"cache_write"`
+	Replies      int64  `json:"replies"`
+	CostMicroUSD int64  `json:"cost_micro_usd"`
+}
+
+// GatewayModelDay sources: read from the harness's own records, or taken from
+// the usage ledger (rysh's own seats and other CLIs' proxy rows).
+const (
+	ModelDaySourceHarness = "harness"
+	ModelDaySourceLedger  = "ledger"
+	// ModelDayModelLedger is the model of a ledger row (design 096 H-3).
+	ModelDayModelLedger = "ledger"
+)
+
+// ModelDayLabel is a model, harness or source name as stored and shown:
+// itself when it is 1-64 of A-Z a-z 0-9 . _ : / @ -, else "other" (UH-2: the
+// names are untrusted text; the client and the server apply the same rule).
+func ModelDayLabel(s string) string {
+	if len(s) == 0 || len(s) > 64 {
+		return "other"
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '.' || c == '_' || c == ':' || c == '/' || c == '@' || c == '-'
+		if !ok {
+			return "other"
+		}
+	}
+	return s
 }
 
 // TagGatewayUsageBatch is the codec tag for MsgGatewayUsageBatch.

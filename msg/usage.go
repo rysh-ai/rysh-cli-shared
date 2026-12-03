@@ -33,7 +33,15 @@ type MsgUsageRecord struct {
 	// (design 022 §4.3). It is a SECOND INDEX over the same record, never a
 	// second record: session totals are summed from the pane rollup only, so
 	// tenant accounting cannot double-count `##cost`. Empty ⇒ untenanted.
-	Tenant       string    `json:"tenant,omitempty"`
+	Tenant string `json:"tenant,omitempty"`
+	// Task attributes this record to a task (CF, R19): a third index of the
+	// same kind as Tenant, never a second record. Empty ⇒ the ledger labels it
+	// from the pane (its task meta, else its Claude session), else none.
+	Task string `json:"task,omitempty"`
+	// Seat is the role of the call inside its task (G14 planner/worker
+	// routing): one of the Seat* values, else ignored by the ledger. Split
+	// of a task's cost, never a second record.
+	Seat         string    `json:"seat,omitempty"`
 	Provider     string    `json:"provider"`
 	Model        string    `json:"model,omitempty"`
 	Source       string    `json:"source"`
@@ -69,12 +77,18 @@ type MsgUsageCheckReply struct {
 	Scope string `json:"scope,omitempty"`
 	// Tenant echoes the tenant the check was made for, when Scope == "tenant".
 	Tenant string `json:"tenant,omitempty"`
+	// SpentMicroUSD / CeilingMicroUSD are the pane's estimated cost today and
+	// its daily cost ceiling, when Scope == "pane_usd" (E6-B).
+	SpentMicroUSD   int64 `json:"spent_micro_usd,omitempty"`
+	CeilingMicroUSD int64 `json:"ceiling_micro_usd,omitempty"`
 }
 
 // Usage check scopes.
 const (
 	UsageScopePane   = "pane"
 	UsageScopeTenant = "tenant"
+	// UsageScopePaneUSD: the pane's daily estimated-cost ceiling bound (E6-B).
+	UsageScopePaneUSD = "pane_usd"
 )
 
 // MsgUsageSnapshotRequest asks the UsageActor for aggregates. Window is
@@ -104,23 +118,57 @@ type UsageCeiling struct {
 	PaneID        string `json:"pane_id"`
 	CeilingTokens int64  `json:"ceiling_tokens"`
 	SpentTokens   int64  `json:"spent_tokens"`
+	// The pane's daily estimated-cost ceiling and today's estimate (E6-B).
+	CeilingMicroUSD int64 `json:"ceiling_micro_usd,omitempty"`
+	SpentMicroUSD   int64 `json:"spent_micro_usd,omitempty"`
 }
 
 // MsgUsageSnapshotReply carries the aggregates for a window.
 type MsgUsageSnapshotReply struct {
-	Window              string         `json:"window"`
-	SessionCostMicroUSD int64          `json:"session_cost_micro_usd"`
-	SessionTokens       int64          `json:"session_tokens"`
-	ByPane              []UsageAgg     `json:"by_pane"`
-	ByAgent             []UsageAgg     `json:"by_agent"`
-	Ceilings            []UsageCeiling `json:"ceilings,omitempty"`
+	Window              string     `json:"window"`
+	SessionCostMicroUSD int64      `json:"session_cost_micro_usd"`
+	SessionTokens       int64      `json:"session_tokens"`
+	ByPane              []UsageAgg `json:"by_pane"`
+	ByAgent             []UsageAgg `json:"by_agent"`
+	// ByTask (CF): spend by task, a second index like ByAgent (never part of
+	// the session total).
+	ByTask []UsageAgg `json:"by_task,omitempty"`
+	// ByTaskSeat splits ByTask by seat: Key "<task>/<seat>", Label the seat.
+	ByTaskSeat []UsageAgg     `json:"by_task_seat,omitempty"`
+	Ceilings   []UsageCeiling `json:"ceilings,omitempty"`
 }
 
 // MsgUsageBudgetSet sets (or clears, with CeilingTokens == 0) a pane's soft
 // alarm + hard token ceiling used by the usage.check endpoint.
+//
+// With USD set it is the pane's daily estimated-cost ceiling instead (E6-B):
+// CeilingMicroUSD sets it, 0 clears it, and the token ceiling is untouched.
+// An old sender never sets USD, so its message keeps its old meaning.
 type MsgUsageBudgetSet struct {
-	PaneID        string `json:"pane_id"`
-	CeilingTokens int64  `json:"ceiling_tokens"`
+	PaneID          string `json:"pane_id"`
+	CeilingTokens   int64  `json:"ceiling_tokens"`
+	USD             bool   `json:"usd,omitempty"`
+	CeilingMicroUSD int64  `json:"ceiling_micro_usd,omitempty"`
+}
+
+// Seats a usage record may name (G14). Anything else is not indexed.
+const (
+	SeatPlanner = "planner"
+	SeatWorker  = "worker"
+	SeatJudge   = "judge"
+)
+
+// ValidUsageSeat says whether s is one of the Seat* values.
+func ValidUsageSeat(s string) bool { return s == SeatPlanner || s == SeatWorker || s == SeatJudge }
+
+// MsgUsagePaneLabels (CF, R19) is what the ledger attributes a pane's spend
+// to: its agent (agent.kind) and its task (task meta, else its Claude
+// session). A pane sends it on its own usage subject when either changes; an
+// empty field clears it. Labels only, never content.
+type MsgUsagePaneLabels struct {
+	PaneID string `json:"pane_id"`
+	Agent  string `json:"agent,omitempty"`
+	Task   string `json:"task,omitempty"`
 }
 
 // TypeTags for usage messages.
@@ -131,6 +179,7 @@ const (
 	TagUsageSnapshotRequest = "MsgUsageSnapshotRequest"
 	TagUsageSnapshotReply   = "MsgUsageSnapshotReply"
 	TagUsageBudgetSet       = "MsgUsageBudgetSet"
+	TagUsagePaneLabels      = "MsgUsagePaneLabels"
 )
 
 // UsageSubject is the per-pane usage record subject.
@@ -151,6 +200,12 @@ func (p *NATSPublisher) SendUsageRecord(rec *MsgUsageRecord) error {
 	return p.Send(UsageSubject(rec.PaneID), rec)
 }
 
+// SendUsagePaneLabels publishes a pane's attribution labels to its usage
+// subject, where the ledger listens.
+func (p *NATSPublisher) SendUsagePaneLabels(l *MsgUsagePaneLabels) error {
+	return p.Send(UsageSubject(l.PaneID), l)
+}
+
 // RegisterUsageCodecs registers all usage message codecs on r.
 func RegisterUsageCodecs(r *CodecRegistry) {
 	r.Register(TagUsageRecord, "*msg.MsgUsageRecord", jsonDecoder[MsgUsageRecord]())
@@ -159,4 +214,5 @@ func RegisterUsageCodecs(r *CodecRegistry) {
 	r.Register(TagUsageSnapshotRequest, "*msg.MsgUsageSnapshotRequest", jsonDecoder[MsgUsageSnapshotRequest]())
 	r.Register(TagUsageSnapshotReply, "*msg.MsgUsageSnapshotReply", jsonDecoder[MsgUsageSnapshotReply]())
 	r.Register(TagUsageBudgetSet, "*msg.MsgUsageBudgetSet", jsonDecoder[MsgUsageBudgetSet]())
+	r.Register(TagUsagePaneLabels, "*msg.MsgUsagePaneLabels", jsonDecoder[MsgUsagePaneLabels]())
 }

@@ -158,3 +158,26 @@ func TestValidateSkipsTokensAndPlaceholders(t *testing.T) {
 		}
 	}
 }
+
+// TestStripeLivePrefixIsBuiltAtRunTime pins the stripe detector's static
+// SyntheticPrefix (the semantic-token prefix) after it moved out of a
+// literal (security-lead ledger 717). Detection itself stays pinned by
+// TestBuiltinDetectorsPositive.
+func TestStripeLivePrefixIsBuiltAtRunTime(t *testing.T) {
+	if got := stripeLivePrefix(); got != "sk_live_" {
+		t.Fatalf("stripeLivePrefix() = %q, want sk_live_", got)
+	}
+	var found bool
+	for _, d := range builtinDetectors() {
+		if d.Name() != "stripe" {
+			continue
+		}
+		found = true
+		if got := d.SyntheticPrefix(); got != "sk_live_" {
+			t.Fatalf("stripe SyntheticPrefix() = %q, want sk_live_", got)
+		}
+	}
+	if !found {
+		t.Fatal("no stripe detector in builtinDetectors()")
+	}
+}

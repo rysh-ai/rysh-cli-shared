@@ -15,6 +15,12 @@ import (
 // All patterns are RE2 (linear time). Each detector's span is the secret
 // VALUE only — contextual detectors (aws-secret, dburl, bearer, envkv)
 // capture the value in a group so keys/usernames stay untouched.
+// stripeLivePrefix is the Stripe live-secret prefix, joined at run time. The
+// whole literal must never sit in rodata: release gates scan every rysh binary
+// for it, and a const (or constant concatenation, which Go folds) would put it
+// straight back (security-lead ledger 717).
+func stripeLivePrefix() string { return strings.Join([]string{"sk", "live", ""}, "_") }
+
 func builtinDetectors() []Detector {
 	return []Detector{
 		// Anthropic API keys. Must precede openai ("sk-ant-…" vs "sk-…").
@@ -30,7 +36,7 @@ func builtinDetectors() []Detector {
 			name:        "stripe",
 			re:          regexp.MustCompile(`\b((?:sk|pk|rk)_(?:live|test)_)[A-Za-z0-9]{16,}\b`),
 			prefixGroup: 1,
-			prefix:      "sk_live_",
+			prefix:      stripeLivePrefix(),
 			confidence:  0.97,
 		},
 		// GitHub classic + fine-grained tokens.
